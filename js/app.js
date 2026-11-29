@@ -13,7 +13,7 @@ const CATS = [
   { id: 'spirit', name: 'Cúng giỗ', icon: '🪔' },
   { id: 'other', name: 'Khác', icon: '📌' },
 ];
-const APP_VERSION = 'v1.24';
+const APP_VERSION = 'v1.25';
 
 const EXP_CATS = [
   { id: 'grocery', name: 'Đi chợ & siêu thị', icon: '🛒' },
@@ -1492,7 +1492,10 @@ function expenseForm(e = {}, scan = null) {
   <form class="form" data-form="expense" data-id="${e.id || ''}" data-adjust="${scan ? (scan.fee || 0) + (scan.service || 0) + (scan.vat || 0) - (scan.discount || 0) : e.adjust || 0}" data-need-amount="${scan?.kind === 'order' && scan?.source === 'shopee' && scan?.total == null ? '1' : ''}">
     <h3>${isNew ? (scan ? 'Kiểm tra hóa đơn' : 'Ghi khoản chi') : 'Sửa khoản chi'}</h3>
     ${scan ? scanNote(scan) : isNew ? `<button type="button" class="btn scan-btn" data-act="scanMenu">📷 Quét bill hoặc ảnh đơn online để điền tự động</button>` : ''}
-    <label>Khoản chi<input name="title" required value="${esc(e.title || '')}" placeholder="VD: Đi Co.opmart, mua xe SH…"></label>
+    <div class="suggest-wrap">
+      <label>Khoản chi<input name="title" required value="${esc(e.title || '')}" placeholder="VD: Phúc Long, đi Co.opmart…" autocomplete="off" autocorrect="off" spellcheck="false" aria-autocomplete="list"></label>
+      <div class="suggest" role="listbox" hidden></div>
+    </div>
     <div class="row2">
       <label>Số tiền<input name="amount" inputmode="decimal" value="${e.amount ? new Intl.NumberFormat('vi-VN').format(e.amount) : ''}" placeholder="VD: 579k, 95tr"></label>
       <label>Thời điểm<input name="at" type="datetime-local" value="${e.at || nowLocal()}"></label>
@@ -1662,6 +1665,133 @@ function onItemInput(input) {
     }
   }
   updateItemsSum(form);
+}
+
+// ---------- Gợi ý tên khoản chi (gõ vài chữ, không cần dấu) ----------
+/** Quán, chuỗi cửa hàng hay gặp + nhóm chi mặc định (dùng khi chưa từng ghi). */
+const COMMON_PLACES = [
+  ['Phúc Long', 'food'], ['Highlands Coffee', 'food'], ['The Coffee House', 'food'], ['Katinat', 'food'], ['Starbucks', 'food'],
+  ['Cộng Cà Phê', 'food'], ['Trung Nguyên Legend', 'food'], ['Phê La', 'food'], ['Gong Cha', 'food'], ['Tocotoco', 'food'],
+  ['KFC', 'food'], ['Lotteria', 'food'], ['Jollibee', 'food'], ["McDonald's", 'food'], ['Pizza Hut', 'food'],
+  ['The Pizza Company', 'food'], ['Texas Chicken', 'food'], ['Popeyes', 'food'], ['Haidilao', 'food'], ['GoGi House', 'food'],
+  ['Kichi-Kichi', 'food'], ['Manwah', 'food'], ['ShopeeFood', 'food'], ['GrabFood', 'food'],
+  ['Bách Hóa Xanh', 'grocery'], ['Co.opmart', 'grocery'], ['Co.opXtra', 'grocery'], ['WinMart', 'grocery'], ['WinMart+', 'grocery'],
+  ['Lotte Mart', 'grocery'], ['AEON', 'grocery'], ['GO!', 'grocery'], ['MM Mega Market', 'grocery'], ['Emart', 'grocery'],
+  ['Circle K', 'grocery'], ['FamilyMart', 'grocery'], ['7-Eleven', 'grocery'], ['GS25', 'grocery'], ['Ministop', 'grocery'], ['Đi chợ', 'grocery'],
+  ['Shopee', 'online'], ['Lazada', 'online'], ['TikTok Shop', 'online'], ['Tiki', 'online'],
+  ['Pharmacity', 'health'], ['Long Châu', 'health'], ['An Khang', 'health'], ['Guardian', 'health'], ['Watsons', 'health'],
+  ['Điện Máy Xanh', 'tech'], ['Thế Giới Di Động', 'tech'], ['FPT Shop', 'tech'], ['CellphoneS', 'tech'],
+  ['Grab', 'travel'], ['Xanh SM', 'travel'], ['Đổ xăng', 'car'], ['Gửi xe', 'car'], ['Rửa xe', 'car'], ['Bảo dưỡng xe', 'car'],
+  ['Tiền điện', 'home'], ['Tiền nước', 'home'], ['Internet', 'home'], ['Tiền nhà', 'home'],
+];
+
+let titleSug = [];
+
+/** Các tên khớp chữ đang gõ: khoản chi đã ghi (nhiều lần, gần đây lên trước) → nơi mua đã lưu → danh sách có sẵn. */
+function titleSuggestions(q) {
+  const f = (x) => fold(x).replace(/[.'’!+-]/g, ' ').replace(/\s+/g, ' ').trim();
+  const fq = f(q);
+  if (!fq) return [];
+  const qWords = fq.split(' ');
+  const map = new Map();
+  const add = (title, extra = {}) => {
+    const t = String(title || '').trim();
+    const k = f(t);
+    if (!k) return;
+    const cur = map.get(k) || { title: t, key: k, count: 0, last: '', kind: extra.kind };
+    if (extra.e) {
+      cur.count++;
+      if ((extra.e.at || '') >= cur.last) {
+        cur.last = extra.e.at || '';
+        cur.title = t;
+        cur.amount = extra.e.amount;
+        cur.category = extra.e.category;
+        cur.method = extra.e.method;
+        cur.shop = extra.e.shop;
+        cur.kind = 'history';
+      }
+    } else if (!cur.category && extra.category) cur.category = extra.category;
+    map.set(k, cur);
+  };
+  for (const e of S.all('expense')) add(e.title, { e });
+  for (const name of expenseShops()) add(name, { kind: 'shop' });
+  for (const [name, category] of COMMON_PLACES) add(name, { kind: 'common', category });
+  const score = (k) => {
+    if (k === fq) return 0;
+    // khớp đầu tên hay đầu một chữ trong tên coi như ngang nhau → khoản đã từng ghi lên trước
+    const words = k.split(' ');
+    if (k.startsWith(fq) || qWords.every((w) => words.some((x) => x.startsWith(w)))) return 3;
+    if (k.replace(/ /g, '').startsWith(fq.replace(/ /g, ''))) return 2;
+    return k.includes(fq) ? 1 : 0;
+  };
+  const rank = { history: 0, shop: 1, common: 2 };
+  return [...map.values()]
+    .map((x) => ({ ...x, score: score(x.key) }))
+    .filter((x) => x.score > 0)
+    .sort((a, b) => b.score - a.score || rank[a.kind] - rank[b.kind] || b.count - a.count || b.last.localeCompare(a.last) || a.title.length - b.title.length)
+    .slice(0, 6);
+}
+
+/** Tô đậm phần chữ khớp (so khớp không dấu nhưng hiển thị đúng chữ gốc). */
+function markMatch(title, q) {
+  const fq = fold(q).trim();
+  const ft = fold(title);
+  let i = ft.indexOf(fq);
+  if (i < 0) {
+    const w = fq.split(/\s+/)[0];
+    i = ft.search(new RegExp(`(^|[^a-z0-9])${w.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+    if (i > 0 && !/[a-z0-9]/.test(ft[i])) i++;
+    if (i < 0) return esc(title);
+    return `${esc(title.slice(0, i))}<b>${esc(title.slice(i, i + w.length))}</b>${esc(title.slice(i + w.length))}`;
+  }
+  return `${esc(title.slice(0, i))}<b>${esc(title.slice(i, i + fq.length))}</b>${esc(title.slice(i + fq.length))}`;
+}
+
+function renderTitleSuggest(input) {
+  const box = input.closest('.suggest-wrap')?.querySelector('.suggest');
+  if (!box) return;
+  titleSug = titleSuggestions(input.value);
+  if (!titleSug.length) {
+    box.hidden = true;
+    box.innerHTML = '';
+    return;
+  }
+  const cat = (id) => EXP_CATS.find((c) => c.id === id);
+  box.innerHTML = titleSug
+    .map((x, i) => {
+      const c = cat(x.category);
+      const meta = x.kind === 'history'
+        ? [x.amount ? `lần trước ${money(x.amount)}` : '', x.count > 1 ? `${x.count} lần` : ''].filter(Boolean).join(' · ')
+        : x.kind === 'shop' ? 'nơi mua đã lưu' : '';
+      return `<button type="button" class="sg" role="option" data-act="pickTitle" data-i="${i}"><span class="sg-ico">${c ? c.icon : '🏷️'}</span><span class="sg-name">${markMatch(x.title, input.value)}</span>${meta ? `<span class="sg-meta">${esc(meta)}</span>` : ''}</button>`;
+    })
+    .join('');
+  box.hidden = false;
+}
+
+function hideTitleSuggest(form) {
+  const box = form?.querySelector('.suggest');
+  if (box) box.hidden = true;
+}
+
+/** Chọn một gợi ý: điền tên; khoản chi mới nhập tay thì điền luôn nhóm, cách thanh toán, nơi mua theo lần trước. */
+function pickTitle(d, el) {
+  const x = titleSug[Number(d.i)];
+  const form = el.closest('form');
+  if (!x || !form) return;
+  form.elements.title.value = x.title;
+  hideTitleSuggest(form);
+  const fresh = !form.dataset.id && !form.querySelector('.scan-note');
+  if (fresh) {
+    if (x.category && EXP_CATS.some((c) => c.id === x.category)) {
+      form.elements.category.value = x.category;
+      form.elements.category.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    if (x.method && METHODS.includes(x.method)) form.elements.method.value = x.method;
+    if (!form.elements.shop.value.trim()) form.elements.shop.value = x.shop || (x.kind !== 'history' ? x.title : '');
+    if (x.amount) form.elements.amount.placeholder = `Lần trước ${new Intl.NumberFormat('vi-VN').format(x.amount)}`;
+  }
+  if (!form.elements.amount.value) form.elements.amount.focus();
 }
 
 /** Tên nơi mua đã dùng ở các khoản chi trước + danh bạ nơi mua. */
@@ -2101,6 +2231,7 @@ const actions = {
   },
   followUp: (d) => followUp(S.get('expense', d.id)),
   scanMenu: () => scanMenu(),
+  pickTitle: (d, el) => pickTitle(d, el),
   scanCamera: () => startScan('camera'),
   scanLibrary: () => startScan('library'),
   scanPaper: () => startScan('library'),
@@ -2300,6 +2431,7 @@ document.addEventListener('input', (e) => {
   if (e.target.matches('form[data-form=done] [name=amount]')) updatePriceHint(e.target.form);
   if (e.target.matches('.item-row input')) onItemInput(e.target);
   if (e.target.matches('form[data-form=expense] [name=amount]')) onAmountInput(e.target);
+  if (e.target.matches('form[data-form=expense] [name=title]')) renderTitleSuggest(e.target);
   if (e.target.matches('[name=expQ]')) setExpQ(e.target.value);
   if (e.target.matches('[name=priceQ]')) $('#sheet .price-list').innerHTML = priceRows(e.target.value);
   // chọn tên shop đã dùng → điền sẵn loại và link
@@ -2316,8 +2448,35 @@ document.addEventListener('input', (e) => {
   }
 });
 
+// gợi ý tên khoản chi: hiện khi chạm vào ô có sẵn chữ, ẩn khi rời ô (chờ chút để kịp bấm chọn)
+document.addEventListener('focusin', (e) => {
+  if (e.target.matches('form[data-form=expense] [name=title]') && e.target.value.trim()) renderTitleSuggest(e.target);
+});
+document.addEventListener('focusout', (e) => {
+  if (e.target.matches('form[data-form=expense] [name=title]')) {
+    const form = e.target.form;
+    setTimeout(() => {
+      if (document.activeElement !== form?.elements.title) hideTitleSuggest(form);
+    }, 250);
+  }
+});
+// giữ ô Khoản chi không bị mất focus khi bấm vào gợi ý (máy tính)
+document.addEventListener('mousedown', (e) => {
+  if (e.target.closest('.suggest')) e.preventDefault();
+});
+
 // Enter trong ô thêm nhanh tên → thêm tên, không gửi cả form việc
 document.addEventListener('keydown', (e) => {
+  // Enter / Esc trong ô Khoản chi đang có gợi ý: Enter chọn gợi ý đầu, Esc đóng
+  if (e.target.matches('form[data-form=expense] [name=title]')) {
+    const box = e.target.form.querySelector('.suggest');
+    if (box && !box.hidden && (e.key === 'Enter' || e.key === 'Escape')) {
+      e.preventDefault();
+      if (e.key === 'Enter') box.querySelector('.sg')?.click();
+      else box.hidden = true;
+      return;
+    }
+  }
   // Enter trong ô món → sang ô kế tiếp, không lưu vội
   if (e.key === 'Enter' && e.target.matches('.item-row input')) {
     e.preventDefault();
