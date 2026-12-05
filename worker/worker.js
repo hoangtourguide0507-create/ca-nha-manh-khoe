@@ -120,6 +120,7 @@ async function handleSync(env, { since = 0, changes = [] }) {
     );
     for (let i = 0; i < stmts.length; i += 50) await env.DB.batch(stmts.slice(i, i + 50));
   }
+  await seedPresets(env, now);
   // lùi 10 giây để không sót bản ghi ghi cùng lúc
   const from = Math.max(0, Number(since) - 10000);
   const { results } = await env.DB.prepare('SELECT kind, id, data, updated_at, deleted FROM items WHERE server_ts > ?').bind(from).all();
@@ -188,7 +189,9 @@ const forUser = (t, user) => t.assignee === 'all' || t.assignee === undefined ||
 
 async function runReminders(env, { force = false } = {}) {
   const { day, hour } = vnNow();
+  await seedPresets(env, Date.now());
   const tasks = await loadTasks(env);
+  const tide = tideAlert(day, await loadTideConfig(env));
   // Nhắc từ giờ đã chọn trở đi: nếu Cron lỡ một lượt thì lượt sau vẫn nhắc.
   // Bảng `notified` đảm bảo mỗi việc chỉ nhắc một lần mỗi ngày.
   const timeOk = (t) => force || hour >= Number(t.remindHour ?? 8);
@@ -198,12 +201,16 @@ async function runReminders(env, { force = false } = {}) {
     ...tasks.filter((t) => needsOrder(t, day) && timeOk(t)).map((t) => ({ t, key: `${t.id}:order`, order: true })),
   ];
 
-  if (!force && due.length) {
+  // cảnh báo triều cường: gửi mọi máy, một lần mỗi ngày từ giờ đã chọn
+  let tideItem = tide && (force || hour >= tide.hour) ? { key: 'tide', tide } : null;
+
+  if (!force && (due.length || tideItem)) {
     const { results } = await env.DB.prepare('SELECT task_id FROM notified WHERE day = ?').bind(day).all();
     const done = new Set(results.map((r) => r.task_id));
     due = due.filter((x) => !done.has(x.key));
+    if (tideItem && done.has(tideItem.key)) tideItem = null;
   }
-  if (!due.length) return { tasks: 0, sent: 0 };
+  if (!due.length && !tideItem) return { tasks: 0, sent: 0 };
 
   const line = ({ t, order }) =>
     order
@@ -215,23 +222,28 @@ async function runReminders(env, { force = false } = {}) {
   let sent = 0;
   for (const s of subs) {
     const mine = due.filter((x) => forUser(x.t, s.user)).sort((a, b) => a.t.nextDue.localeCompare(b.t.nextDue));
-    if (!mine.length) continue;
+    if (!mine.length && !tideItem) continue;
     const badge = allDueToday.filter((t) => forUser(t, s.user)).length;
     const one = mine[0];
-    const payload =
-      mine.length === 1
-        ? one.order
-          ? { title: `🛒 Đặt hàng: ${one.t.buyItem || one.t.title}`, body: `Cần cho “${one.t.title}” ${dueText(one.t, day)}${shopText(one.t.buy) ? ' · ' + shopText(one.t.buy) : ''}. Mở app để mua lại.` }
-          : { title: `${one.t.icon || '🔔'} ${one.t.title}`, body: `Đến hạn ${dueText(one.t, day)}${one.t.note ? ' · ' + one.t.note : ''}` }
-        : { title: `Home · ${mine.length} việc cần làm`, body: mine.map(line).join('\n') };
+    let payload;
+    if (!mine.length) payload = { title: tideItem.tide.title, body: tideItem.tide.body };
+    else if (mine.length === 1 && !tideItem)
+      payload = one.order
+        ? { title: `🛒 Đặt hàng: ${one.t.buyItem || one.t.title}`, body: `Cần cho “${one.t.title}” ${dueText(one.t, day)}${shopText(one.t.buy) ? ' · ' + shopText(one.t.buy) : ''}. Mở app để mua lại.` }
+        : { title: `${one.t.icon || '🔔'} ${one.t.title}`, body: `Đến hạn ${dueText(one.t, day)}${one.t.note ? ' · ' + one.t.note : ''}` };
+    else
+      payload = {
+        title: tideItem ? `Home · ${tideItem.tide.short} & ${mine.length} việc` : `Home · ${mine.length} việc cần làm`,
+        body: [...(tideItem ? [tideItem.tide.line] : []), ...mine.map(line)].join('\n'),
+      };
     if (await deliver(env, s, { ...payload, tag: `sonha-${day}-${hour}`, url: './', badge })) sent++;
   }
 
   if (!force) {
     const stmt = env.DB.prepare('INSERT OR IGNORE INTO notified (task_id, day) VALUES (?, ?)');
-    await env.DB.batch([...due.map((x) => stmt.bind(x.key, day)), env.DB.prepare('DELETE FROM notified WHERE day < ?').bind(addDays(day, -30))]);
+    await env.DB.batch([...[...due, ...(tideItem ? [tideItem] : [])].map((x) => stmt.bind(x.key, day)), env.DB.prepare('DELETE FROM notified WHERE day < ?').bind(addDays(day, -30))]);
   }
-  return { tasks: due.length, sent };
+  return { tasks: due.length, tide: !!tideItem, sent };
 }
 
 async function testPush(env, { user }) {
@@ -256,6 +268,311 @@ async function deliver(env, s, payload) {
     console.log('push error', e.message);
     return false;
   }
+}
+
+// ---------------------------------------------------------------------
+//  Âm lịch & triều cường — chép từ js/lunar.js và js/tide.js (Worker là một file).
+//  Sửa bên đó thì sửa cả ở đây.
+// ---------------------------------------------------------------------
+const LUNAR = (() => {
+  const TZ = 7;
+  const PI = Math.PI;
+  const INT = Math.floor;
+
+  function jdFromDate(dd, mm, yy) {
+    const a = INT((14 - mm) / 12);
+    const y = yy + 4800 - a;
+    const m = mm + 12 * a - 3;
+    let jd = dd + INT((153 * m + 2) / 5) + 365 * y + INT(y / 4) - INT(y / 100) + INT(y / 400) - 32045;
+    if (jd < 2299161) jd = dd + INT((153 * m + 2) / 5) + 365 * y + INT(y / 4) - 32083;
+    return jd;
+  }
+
+  function newMoon(k) {
+    const T = k / 1236.85;
+    const T2 = T * T;
+    const T3 = T2 * T;
+    const dr = PI / 180;
+    let jd1 = 2415020.75933 + 29.53058868 * k + 0.0001178 * T2 - 0.000000155 * T3;
+    jd1 += 0.00033 * Math.sin((166.56 + 132.87 * T - 0.009173 * T2) * dr);
+    const M = 359.2242 + 29.10535608 * k - 0.0000333 * T2 - 0.00000347 * T3;
+    const Mpr = 306.0253 + 385.81691806 * k + 0.0107306 * T2 + 0.00001236 * T3;
+    const F = 21.2964 + 390.67050646 * k - 0.0016528 * T2 - 0.00000239 * T3;
+    let C1 = (0.1734 - 0.000393 * T) * Math.sin(M * dr) + 0.0021 * Math.sin(2 * dr * M);
+    C1 = C1 - 0.4068 * Math.sin(Mpr * dr) + 0.0161 * Math.sin(dr * 2 * Mpr);
+    C1 = C1 - 0.0004 * Math.sin(dr * 3 * Mpr);
+    C1 = C1 + 0.0104 * Math.sin(dr * 2 * F) - 0.0051 * Math.sin(dr * (M + Mpr));
+    C1 = C1 - 0.0074 * Math.sin(dr * (M - Mpr)) + 0.0004 * Math.sin(dr * (2 * F + M));
+    C1 = C1 - 0.0004 * Math.sin(dr * (2 * F - M)) - 0.0006 * Math.sin(dr * (2 * F + Mpr));
+    C1 = C1 + 0.001 * Math.sin(dr * (2 * F - Mpr)) + 0.0005 * Math.sin(dr * (2 * Mpr + M));
+    const deltat =
+      T < -11
+        ? 0.001 + 0.000839 * T + 0.0002261 * T2 - 0.00000845 * T3 - 0.000000081 * T * T3
+        : -0.000278 + 0.000265 * T + 0.000262 * T2;
+    return jd1 + C1 - deltat;
+  }
+
+  const newMoonDay = (k) => INT(newMoon(k) + 0.5 + TZ / 24);
+
+  function sunLongitude(jdn) {
+    const T = (jdn - 2451545.0) / 36525;
+    const T2 = T * T;
+    const dr = PI / 180;
+    const M = 357.5291 + 35999.0503 * T - 0.0001559 * T2 - 0.00000048 * T * T2;
+    const L0 = 280.46645 + 36000.76983 * T + 0.0003032 * T2;
+    let DL = (1.9146 - 0.004817 * T - 0.000014 * T2) * Math.sin(dr * M);
+    DL += (0.019993 - 0.000101 * T) * Math.sin(dr * 2 * M) + 0.00029 * Math.sin(dr * 3 * M);
+    let L = (L0 + DL) * dr;
+    L -= PI * 2 * INT(L / (PI * 2));
+    return L;
+  }
+  const sunLongitudeSector = (dayNumber) => INT((sunLongitude(dayNumber - 0.5 - TZ / 24) / PI) * 6);
+
+  function lunarMonth11(yy) {
+    const off = jdFromDate(31, 12, yy) - 2415021;
+    const k = INT(off / 29.530588853);
+    let nm = newMoonDay(k);
+    if (sunLongitudeSector(nm) >= 9) nm = newMoonDay(k - 1);
+    return nm;
+  }
+
+  function leapMonthOffset(a11) {
+    const k = INT((a11 - 2415021.076998695) / 29.530588853 + 0.5);
+    let last;
+    let i = 1;
+    let arc = sunLongitudeSector(newMoonDay(k + i));
+    do {
+      last = arc;
+      i++;
+      arc = sunLongitudeSector(newMoonDay(k + i));
+    } while (arc !== last && i < 14);
+    return i - 1;
+  }
+
+  const cache = new Map();
+
+  /** 'YYYY-MM-DD' (dương) → { day, month, year, leap, monthDays } (âm). */
+  function toLunar(s) {
+    if (cache.has(s)) return cache.get(s);
+    const [yy, mm, dd] = s.split('-').map(Number);
+    const dayNumber = jdFromDate(dd, mm, yy);
+    const k = INT((dayNumber - 2415021.076998695) / 29.530588853);
+    let monthStart = newMoonDay(k + 1);
+    let nextStart = newMoonDay(k + 2);
+    if (monthStart > dayNumber) {
+      nextStart = monthStart;
+      monthStart = newMoonDay(k);
+    }
+    let a11 = lunarMonth11(yy);
+    let b11 = a11;
+    let year;
+    if (a11 >= monthStart) {
+      year = yy;
+      a11 = lunarMonth11(yy - 1);
+    } else {
+      year = yy + 1;
+      b11 = lunarMonth11(yy + 1);
+    }
+    const day = dayNumber - monthStart + 1;
+    const diff = INT((monthStart - a11) / 29);
+    let leap = false;
+    let month = diff + 11;
+    if (b11 - a11 > 365) {
+      const leapDiff = leapMonthOffset(a11);
+      if (diff >= leapDiff) {
+        month = diff + 10;
+        if (diff === leapDiff) leap = true;
+      }
+    }
+    if (month > 12) month -= 12;
+    if (month >= 11 && diff < 4) year -= 1;
+    const r = { day, month, year, leap, monthDays: nextStart - monthStart };
+    if (cache.size > 2000) cache.clear();
+    cache.set(s, r);
+    return r;
+  }
+
+  const pad2 = (n) => String(n).padStart(2, '0');
+  function addDay(s, n) {
+    const [y, m, d] = s.split('-').map(Number);
+    const t = new Date(Date.UTC(y, m - 1, d) + n * 86400000);
+    return `${t.getUTCFullYear()}-${pad2(t.getUTCMonth() + 1)}-${pad2(t.getUTCDate())}`;
+  }
+
+  /** Ngày âm có khớp không. Tháng thiếu (29 ngày) thì "ngày 30" tính là ngày 29. */
+  function matchDay(l, want) {
+    return l.day === want || (want === 30 && l.monthDays === 29 && l.day === 29);
+  }
+
+  /**
+   * Ngày dương gần nhất (>= from) rơi vào ngày âm cần tìm.
+   *   mode 'monthly': days = [1, 15]… mỗi tháng âm (kể cả tháng nhuận)
+   *   mode 'yearly' : day + month, mỗi năm âm (bỏ qua tháng nhuận, như lệ cúng giỗ)
+   */
+  function nextLunar({ mode, days, day, month }, from) {
+    let s = from;
+    for (let i = 0; i < 420; i++, s = addDay(s, 1)) {
+      const l = toLunar(s);
+      if (mode === 'yearly') {
+        if (!l.leap && l.month === month && matchDay(l, day)) return s;
+      } else if ((days || []).some((d) => matchDay(l, d))) {
+        return s;
+      }
+    }
+    return null;
+  }
+
+
+  const TIDE_DEFAULT = { on: true, kys: ['ram'], season: 'all', hour: 8 };
+  const TIDE_HOURS = 'khoảng 16h – 20h';
+  const TIDE_SEARCH = 'https://www.google.com/search?q=' + encodeURIComponent('dự báo triều cường TPHCM hôm nay');
+
+  const KYS = [
+    { id: 'ram', name: 'Kỳ rằm', range: '14 – 18 âm' },
+    { id: 'dau', name: 'Kỳ mùng 1', range: '30 – mùng 3 âm' },
+  ];
+
+  /** Cấu hình đã lưu (config id 'tide') ghép với mặc định. */
+  function tideConfig(saved) {
+    const c = { ...TIDE_DEFAULT, ...(saved || {}) };
+    if (!Array.isArray(c.kys)) c.kys = TIDE_DEFAULT.kys;
+    return c;
+  }
+
+  /** Tháng âm của đợt triều (ngày cuối tháng tính sang tháng sau). */
+  function tideMonth(l) {
+    return l.day >= 25 ? (l.month % 12) + 1 : l.month;
+  }
+
+  /** Mức triều theo tháng âm. */
+  function tideLevel(month) {
+    if (month >= 9 && month <= 11) return { id: 'high', label: 'Mùa triều cường — dễ ngập', short: 'triều rất cao' };
+    if (month === 12 || month === 1) return { id: 'mid', label: 'Triều còn cao', short: 'triều cao' };
+    return { id: 'low', label: 'Triều thường thấp hơn mùa cao điểm', short: 'triều lên' };
+  }
+
+  /** Ngày 'YYYY-MM-DD' có nằm trong đợt triều cường không. null nếu không. */
+  function tideDay(s, cfg = TIDE_DEFAULT) {
+    if (!cfg.on) return null;
+    const l = toLunar(s);
+    let ky = null;
+    if (cfg.kys.includes('ram') && l.day >= 14 && l.day <= 18) ky = 'ram';
+    else if (cfg.kys.includes('dau') && (l.day <= 3 || l.day === l.monthDays)) ky = 'dau';
+    if (!ky) return null;
+    const month = tideMonth(l);
+    if (cfg.season === 'season' && !(month >= 9 || month === 1)) return null;
+    return { day: s, ky, lunar: l, month, level: tideLevel(month), peak: ky === 'ram' ? l.day >= 15 && l.day <= 17 : l.day >= 1 && l.day <= 3 };
+  }
+
+  /** Đợt triều gần nhất có ngày cuối >= from (đang diễn ra hoặc sắp tới), dò tối đa `within` ngày. */
+  function nextTide(from, cfg = TIDE_DEFAULT, within = 40) {
+    if (!cfg.on) return null;
+    let s = from;
+    // đang giữa đợt thì lùi về ngày đầu
+    if (tideDay(s, cfg)) while (tideDay(addDay(s, -1), cfg)) s = addDay(s, -1);
+    for (let i = 0; i < within; i++, s = addDay(s, 1)) {
+      const first = tideDay(s, cfg);
+      if (!first) continue;
+      const days = [first];
+      let e = s;
+      while (days.length < 8) {
+        const nx = tideDay(addDay(e, 1), cfg);
+        if (!nx) break;
+        days.push(nx);
+        e = addDay(e, 1);
+      }
+      return { start: s, end: e, days, ky: first.ky, level: tideLevel(days[days.length >> 1].month) };
+    }
+    return null;
+  }
+
+  return { toLunar, nextLunar, tideConfig, tideDay, nextTide, TIDE_HOURS };
+})();
+
+async function loadTideConfig(env) {
+  const row = await env.DB.prepare("SELECT data FROM items WHERE kind = 'config' AND id = 'tide' AND deleted = 0").first();
+  return LUNAR.tideConfig(row?.data ? JSON.parse(row.data) : null);
+}
+
+const dm = (s) => {
+  const [, m, d] = s.split('-');
+  return `${Number(d)}/${Number(m)}`;
+};
+
+/** Nội dung nhắc triều cường hôm nay (trong đợt, hoặc ngày trước khi đợt bắt đầu). null nếu không có. */
+function tideAlert(day, cfg) {
+  if (!cfg.on) return null;
+  const w = LUNAR.nextTide(day, cfg, 2);
+  if (!w) return null;
+  const a = w.days[0].lunar;
+  const b = w.days[w.days.length - 1].lunar;
+  const range = `${a.day}/${a.month} → ${b.day}/${b.month} âm (${dm(w.start)} → ${dm(w.end)})`;
+  const hour = Number(cfg.hour ?? 8);
+  if (day < w.start) {
+    if (addDays(day, 1) !== w.start) return null;
+    return {
+      hour,
+      short: 'triều cường từ mai',
+      title: '🌊 Từ mai có triều cường',
+      body: `${range}. ${w.level.label}. Đỉnh triều thường chiều tối (${LUNAR.TIDE_HOURS}) — cân đối lịch di chuyển mấy ngày này.`,
+      line: `🌊 Từ mai triều cường · ${range}`,
+    };
+  }
+  const d = w.days.find((x) => x.day === day);
+  const l = d.lunar;
+  const nth = w.days.indexOf(d) + 1;
+  const note = `${l.day}/${l.month} âm · ngày ${nth}/${w.days.length} của đợt${d.peak ? ' (cao điểm)' : ''}`;
+  return {
+    hour,
+    short: 'triều cường',
+    title: '🌊 Triều cường chiều tối nay',
+    body: `${note}. ${w.level.label}. Đỉnh triều thường ${LUNAR.TIDE_HOURS} — tránh đường hay ngập, đi sớm hoặc về muộn hơn.`,
+    line: `🌊 Triều cường chiều tối nay (${LUNAR.TIDE_HOURS}) · ${note}`,
+  };
+}
+
+// ---------------------------------------------------------------------
+//  Việc tạo sẵn (một lần cho cả nhà; xóa đi thì không tạo lại)
+// ---------------------------------------------------------------------
+const PRESETS = [
+  {
+    seed: 'seed:ram-than-tai',
+    task: {
+      id: 'preset-ram-than-tai',
+      title: 'Mua hoa, trái cây cúng Thần Tài – Thổ Địa',
+      icon: '💐',
+      category: 'spirit',
+      type: 'lunar',
+      lunarMode: 'monthly',
+      lunarDays: [15],
+      remindBefore: 1,
+      remindHour: 8,
+      assignee: 'all',
+      trackAmount: true,
+      orderBefore: 0,
+      note: 'Hoa tươi, trái cây, nhang đèn — mua từ 14 âm để kịp cúng rằm',
+      subjects: [],
+      finished: false,
+    },
+  },
+];
+
+let presetsSeeded = false;
+async function seedPresets(env, now) {
+  if (presetsSeeded) return;
+  for (const p of PRESETS) {
+    const done = await env.DB.prepare('SELECT v FROM meta WHERE k = ?').bind(p.seed).first();
+    if (done) continue;
+    const today = vnNow().day;
+    const task = { ...p.task, nextDue: LUNAR.nextLunar({ mode: 'monthly', days: p.task.lunarDays }, today), updatedAt: now };
+    await env.DB.batch([
+      env.DB.prepare('INSERT OR IGNORE INTO items (kind, id, data, updated_at, deleted, server_ts) VALUES (?1, ?2, ?3, ?4, 0, ?5)').bind(
+        'task', task.id, JSON.stringify(task), now, now
+      ),
+      env.DB.prepare('INSERT OR IGNORE INTO meta (k, v) VALUES (?, ?)').bind(p.seed, String(now)),
+    ]);
+  }
+  presetsSeeded = true;
 }
 
 // ---------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import * as S from './store.js';
 import * as D from './schedule.js';
 import { lunarShort, toLunar } from './lunar.js';
+import { tideConfig, nextTide, KYS, TIDE_HOURS, TIDE_SEARCH } from './tide.js';
 import { enablePush, disablePush, pushState, refreshPushOwner, isStandalone } from './push.js';
 
 // ---------- Danh mục & mẫu ----------
@@ -13,7 +14,7 @@ const CATS = [
   { id: 'spirit', name: 'Cúng giỗ', icon: '🪔' },
   { id: 'other', name: 'Khác', icon: '📌' },
 ];
-const APP_VERSION = 'v1.25';
+const APP_VERSION = 'v1.26';
 
 const EXP_CATS = [
   { id: 'grocery', name: 'Đi chợ & siêu thị', icon: '🛒' },
@@ -34,6 +35,7 @@ const TEMPLATES = [
   { title: 'Tiền điện', icon: '⚡', category: 'bill', type: 'monthly', day: 5, trackAmount: true, remindBefore: 1 },
   { title: 'Tiền nước', icon: '💧', category: 'bill', type: 'monthly', day: 10, trackAmount: true, remindBefore: 1 },
   { title: 'Internet', icon: '🌐', category: 'bill', type: 'monthly', day: 15, trackAmount: true },
+  { title: 'Mua hoa, trái cây cúng Thần Tài – Thổ Địa', icon: '💐', category: 'spirit', type: 'lunar', lunarMode: 'monthly', lunarDays: [15], remindBefore: 1, remindHour: 8, trackAmount: true, note: 'Hoa tươi, trái cây, nhang đèn — mua từ 14 âm để kịp cúng rằm' },
   { title: 'Thắp hương mùng 1 & rằm', icon: '🪔', category: 'spirit', type: 'lunar', lunarMode: 'monthly', lunarDays: [1, 15], remindBefore: 1, remindHour: 7 },
   { title: 'Giỗ ', icon: '🕯️', category: 'spirit', type: 'lunar', lunarMode: 'yearly', lunarDay: '', lunarMonth: '', remindBefore: 7, remindHour: 8 },
   { title: 'Cúng ông Công ông Táo', icon: '🎏', category: 'spirit', type: 'lunar', lunarMode: 'yearly', lunarDay: 23, lunarMonth: 12, remindBefore: 3, remindHour: 8 },
@@ -326,6 +328,76 @@ function section(title, list, today, extra = '') {
   return `<section><h2>${title}<span class="count">${list.length}</span>${extra}</h2>${list.map((t) => taskCard(t, today)).join('')}</section>`;
 }
 
+// ---------- Triều cường ----------
+const tideCfg = () => tideConfig(S.get('config', 'tide'));
+const dmy = (s) => `${Number(s.slice(8))}/${Number(s.slice(5, 7))}`;
+
+/** Thẻ đợt triều cường ở màn Hôm nay: hiện khi đợt đang diễn ra hoặc bắt đầu trong 5 ngày tới. */
+function tideCard(t) {
+  const cfg = tideCfg();
+  const w = nextTide(t, cfg, 6);
+  if (!w) return '';
+  const now = w.days.find((d) => d.day === t);
+  const n = D.diffDays(t, w.start);
+  const a = w.days[0].lunar;
+  const b = w.days[w.days.length - 1].lunar;
+  const head = now
+    ? `Chiều tối nay có triều cường${now.peak ? ' · cao điểm' : ''}`
+    : n === 1
+      ? 'Từ mai có triều cường'
+      : `Còn ${n} ngày tới đợt triều cường`;
+  const days = w.days
+    .map(
+      (d) =>
+        `<span class="tide-day${d.day === t ? ' now' : ''}${d.peak ? ' peak' : ''}"><b>${D.weekday(d.day)}</b>${dmy(d.day)}<i>${d.lunar.day}/${d.lunar.month}</i></span>`
+    )
+    .join('');
+  return `
+  <section class="card tide ${w.level.id}">
+    <div class="tide-head"><span class="tide-ico">🌊</span><div><b>${head}</b><div class="hint">${a.day}/${a.month} → ${b.day}/${b.month} âm · ${esc(w.level.label)}</div></div></div>
+    <div class="tide-days">${days}</div>
+    <div class="hint">Đỉnh triều thường chiều tối (${TIDE_HOURS}). Sắp xếp đi sớm hoặc về muộn, tránh đường hay ngập. <a href="${TIDE_SEARCH}" target="_blank" rel="noopener">Xem dự báo giờ đỉnh triều ↗</a></div>
+  </section>`;
+}
+
+function tideSettings() {
+  const c = tideCfg();
+  const w = nextTide(D.today(), c, 400);
+  return `
+  <section><h2>🌊 Cảnh báo triều cường</h2>
+  <form class="card form" data-form="tide">
+    <label class="check"><input type="checkbox" name="on" ${c.on ? 'checked' : ''}> Nhắc khi chiều tối có triều cường</label>
+    <div class="label">Kỳ triều</div>
+    ${KYS.map((k) => `<label class="check"><input type="checkbox" name="kys" value="${k.id}" ${c.kys.includes(k.id) ? 'checked' : ''}> ${k.name} <span class="hint">· ${k.range}</span></label>`).join('')}
+    <div class="row2">
+      <label>Tháng<select name="season">
+        <option value="all" ${c.season !== 'season' ? 'selected' : ''}>Mọi tháng</option>
+        <option value="season" ${c.season === 'season' ? 'selected' : ''}>Mùa triều cường (tháng 9 → Giêng âm)</option>
+      </select></label>
+      <label>Giờ nhắc<select name="hour">${hourOptions(Number(c.hour))}</select></label>
+    </div>
+    <div class="hint">${
+      c.on && w
+        ? `Đợt gần nhất: ${D.weekday(w.start)} ${dmy(w.start)} → ${D.weekday(w.end)} ${dmy(w.end)} (${w.days[0].lunar.day}/${w.days[0].lunar.month} → ${w.days[w.days.length - 1].lunar.day}/${w.days[w.days.length - 1].lunar.month} âm). `
+        : ''
+    }Thông báo gửi cả hai máy: hôm trước đợt và mỗi ngày trong đợt. Ngày tính theo âm lịch, giờ đỉnh triều là ước lượng (${TIDE_HOURS}) — mức nước thật xem bản tin Đài KTTV Nam Bộ.</div>
+  </form></section>`;
+}
+
+function saveTide(form) {
+  const f = new FormData(form);
+  const kys = f.getAll('kys');
+  document.activeElement?.blur();
+  S.put('config', {
+    id: 'tide',
+    on: f.get('on') === 'on' && kys.length > 0,
+    kys: kys.length ? kys : ['ram'],
+    season: f.get('season') || 'all',
+    hour: Number(f.get('hour') ?? 8),
+  });
+  toast('Đã lưu cảnh báo triều cường');
+}
+
 // ---------- Các màn hình ----------
 function viewToday() {
   const t = D.today();
@@ -359,6 +431,7 @@ function viewToday() {
     <div class="stat ${todays.length ? 'warn' : ''}"><b>${todays.length}</b><span>☀️ Hôm nay</span></div>
     <div class="stat ${soon.length ? 'soon' : ''}"><b>${soon.length}</b><span>🌱 7 ngày tới</span></div>
   </div>
+  ${tideCard(t)}
   ${section('Quá hạn', overdue, t)}
   ${(() => {
     const orders = activeTasks().filter((x) => needsOrder(x, t)).sort(byDue);
@@ -784,6 +857,8 @@ function viewSettings() {
     <button class="btn ghost" data-act="disablePush">Tắt thông báo trên máy này</button>
     <div class="hint">Máy chủ kiểm tra mỗi giờ và nhắc mỗi việc từ giờ bạn chọn (mặc định 8:00). Nếu lỡ một lượt thì lượt sau vẫn nhắc, mỗi việc chỉ nhắc một lần mỗi ngày. Việc quá hạn sẽ được nhắc lại mỗi ngày cho đến khi xong.</div>
   </div></section>
+
+  ${tideSettings()}
 
   <section><h2>Nơi mua</h2>
   <div class="card form">
@@ -2501,6 +2576,7 @@ document.addEventListener('change', async (e) => {
     const btn = e.target.form.querySelector('[data-act=showItems]');
     if (btn) actions.showItems({}, btn);
   }
+  if (e.target.closest('form[data-form=tide]')) return saveTide(e.target.form);
   if (e.target.dataset.actChange === 'import') {
     const file = e.target.files[0];
     if (!file) return;
@@ -2522,6 +2598,7 @@ document.addEventListener('submit', async (e) => {
   else if (kind === 'expense') saveExpense(form);
   else if (kind === 'subject') saveSubject(form);
   else if (kind === 'shop') saveShop(form);
+  else if (kind === 'tide') saveTide(form);
   else if (kind === 'log') {
     const l = S.get('log', form.dataset.id);
     if (!l) return closeSheet();

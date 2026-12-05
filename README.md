@@ -7,6 +7,8 @@ Web app nhắc việc nhà cho hai vợ chồng. Dữ liệu đồng bộ giữa
   - *Theo tháng*: ngày cố định mỗi M tháng. Ví dụ tiền điện ngày 5 hằng tháng, bảo hiểm xe hằng năm. Trả trễ vẫn nhắc đúng ngày ở kỳ sau.
   - *Âm lịch*: hằng tháng (mùng 1, rằm, hay bất kỳ ngày âm nào) hoặc hằng năm (ngày giỗ, ông Công ông Táo, Vu Lan…). Tháng thiếu thì ngày 30 tính là ngày 29; giỗ không tính tháng nhuận.
   - *Một lần*: ví dụ hết bảo hành, lịch hẹn.
+- **Cúng rằm Thần Tài – Thổ Địa**: có sẵn việc *Mua hoa, trái cây cúng Thần Tài – Thổ Địa* (rằm hằng tháng, nhắc từ 14 âm lúc 8:00, ghi được tiền mua). Máy chủ tự tạo một lần cho cả nhà; xóa đi thì không tạo lại, muốn thêm lại thì chọn trong danh sách mẫu.
+- **Cảnh báo triều cường** (Cài đặt → 🌊): theo âm lịch, kỳ rằm 14–18 âm (bật thêm kỳ mùng 1 nếu muốn), mọi tháng hoặc chỉ mùa triều cường (tháng 9 → Giêng âm). Màn *Hôm nay* hiện thẻ đợt triều từ 5 ngày trước; thông báo gửi cả hai máy hôm trước đợt và mỗi ngày trong đợt: chiều tối (khoảng 16h–20h) dễ ngập, để sắp xếp lịch đi lại. Giờ đỉnh triều là ước lượng, có link xem dự báo thật.
 - **Hôm nay**: hiện việc quá hạn, việc đến hạn hôm nay và việc trong 7 ngày tới. Bấm ✓ là xong, có nút hoàn tác.
 - **Chi phí & nơi mua**: việc bật *Ghi chi phí* sẽ hỏi giá và nơi mua mỗi lần xong (Shopee, Lazada, TikTok Shop, cửa hàng, Zalo người bán), gõ tắt được như `850k` hay `1tr2`. Trang chi tiết hiện giá lần trước, giá rẻ nhất, tổng năm, biểu đồ các kỳ và nút **Mua lại** (mở link Shopee, nhắn Zalo người bán, gọi hoặc chỉ đường tới cửa hàng).
 - **Quét hóa đơn** (nút tròn **📷 Quét bill** giữa thanh công cụ): **Chụp bill** bằng camera, hoặc **Chọn ảnh có sẵn** (một hoặc nhiều ảnh) — ảnh bill giấy đã chụp hay ảnh chụp màn hình đơn Shopee, Lazada, TikTok Shop, Tiki, ShopeeFood, Grab, biên lai MoMo, ZaloPay, ShopeePay, app ngân hàng đều được, app tự nhận loại ảnh (đơn dài nhiều ảnh tự ghép). App đọc nơi mua, ngày giờ, từng món (số lượng, đơn giá, thành tiền), phí ship, khuyến mãi/voucher, tổng tiền, mã đơn/mã giao dịch rồi điền sẵn vào khoản chi để xem lại trước khi lưu. Đọc chữ ngay trên máy, ảnh không gửi đi đâu. Lần đầu tải bộ đọc chữ khoảng 110 MB.
@@ -36,6 +38,7 @@ worker/worker.js                                              ← máy chủ (Cl
 | `js/app.js` | Giao diện, các màn hình, form |
 | `js/schedule.js` | Tính ngày đến hạn |
 | `js/lunar.js` | Đổi ngày dương sang âm lịch Việt Nam (UTC+7), tìm ngày âm kế tiếp |
+| `js/tide.js` | Đợt triều cường theo âm lịch (Worker có bản sao) |
 | `js/store.js` | Lưu trên máy và đồng bộ. Địa chỉ Worker mặc định nằm ở `DEFAULT_API` |
 | `js/push.js` | Bật hoặc tắt thông báo |
 | `js/ocr/` | Bộ đọc hóa đơn đã đóng gói (dựng từ `tools/ocr/`, mã gốc [sakutara/chia-tien](https://github.com/sakutara/chia-tien), MIT) |

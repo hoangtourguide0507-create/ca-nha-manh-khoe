@@ -1,6 +1,6 @@
 // Service worker: chạy offline + nhận thông báo đẩy.
 // Khi sửa file giao diện, tăng số phiên bản để máy tải bản mới.
-const CACHE = 'sonha-v27';
+const CACHE = 'sonha-v28';
 const ASSETS = [
   './',
   'index.html',
@@ -10,6 +10,7 @@ const ASSETS = [
   'js/schedule.js',
   'js/push.js',
   'js/lunar.js',
+  'js/tide.js',
   'manifest.webmanifest',
   'icons/icon-180.png',
   'icons/icon-192.png',
