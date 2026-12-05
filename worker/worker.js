@@ -44,6 +44,8 @@ export default {
           return json({ ok: true });
         case 'POST /test-push':
           return json(await testPush(env, body));
+        case 'GET /tide':
+          return json(await getLiveTide(env, { force: url.searchParams.get('refresh') === '1' }));
         case 'POST /remind-now':
           return json(await runReminders(env, { force: true }));
         default:
@@ -191,7 +193,8 @@ async function runReminders(env, { force = false } = {}) {
   const { day, hour } = vnNow();
   await seedPresets(env, Date.now());
   const tasks = await loadTasks(env);
-  const tide = tideAlert(day, await loadTideConfig(env));
+  const { live } = await getLiveTide(env).catch(() => ({ live: null }));
+  const tide = tideAlert(day, await loadTideConfig(env), live);
   // Nhắc từ giờ đã chọn trở đi: nếu Cron lỡ một lượt thì lượt sau vẫn nhắc.
   // Bảng `notified` đảm bảo mỗi việc chỉ nhắc một lần mỗi ngày.
   const timeOk = (t) => force || hour >= Number(t.remindHour ?? 8);
@@ -268,6 +271,233 @@ async function deliver(env, s, payload) {
     console.log('push error', e.message);
     return false;
   }
+}
+
+// ---------------------------------------------------------------------
+//  Triều cường trực tiếp: bản tin dự báo thủy văn hạn ngắn TP.HCM của Đài KTTV Nam Bộ
+//  (PDF xuất từ Excel, ra khoảng 8h45 mỗi sáng). Đọc PDF ngay trong Worker, lấy mực nước
+//  thực đo hôm qua + dự báo 5 ngày (2 đỉnh triều/ngày, có giờ) của Phú An, Nhà Bè, Thủ Dầu Một.
+// ---------------------------------------------------------------------
+async function pdfLines(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 8192) s += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  const objs = new Map();
+  const re = /(\d+)\s+0\s+obj\b/g;
+  let m;
+  while ((m = re.exec(s))) {
+    const start = m.index + m[0].length;
+    const end = s.indexOf('endobj', start);
+    if (end < 0) break;
+    const body = s.slice(start, end);
+    const si = body.search(/\bstream\r?\n/);
+    let dict = body;
+    let data = null;
+    if (si >= 0) {
+      dict = body.slice(0, si);
+      const ds = start + si + body.slice(si).match(/^stream\r?\n/)[0].length;
+      const lenM = dict.match(/\/Length\s+(\d+)(?!\s+0\s+R)/);
+      const de = lenM ? ds + Number(lenM[1]) : s.indexOf('endstream', ds);
+      data = bytes.subarray(ds, de);
+    }
+    objs.set(m[1], { dict, data });
+    re.lastIndex = end;
+  }
+  const inflate = async (o) => {
+    if (!o?.data) return '';
+    let b = o.data;
+    if (/\/FlateDecode/.test(o.dict)) {
+      const ds = new DecompressionStream('deflate');
+      const w = ds.writable.getWriter();
+      w.write(b).catch(() => {});
+      w.close().catch(() => {});
+      b = new Uint8Array(await new Response(ds.readable).arrayBuffer());
+    }
+    let t = '';
+    for (let i = 0; i < b.length; i += 8192) t += String.fromCharCode.apply(null, b.subarray(i, i + 8192));
+    return t;
+  };
+  const ref = (dict, key) => (dict.match(new RegExp('/' + key + '\\s+(\\d+)\\s+0\\s+R')) || [])[1];
+  const hexStr = (h) => {
+    let out = '';
+    for (let i = 0; i + 3 < h.length; i += 4) out += String.fromCharCode(parseInt(h.slice(i, i + 4), 16));
+    return out;
+  };
+  async function cmap(id) {
+    const map = new Map();
+    const t = await inflate(objs.get(id));
+    for (const blk of t.matchAll(/beginbfchar([\s\S]*?)endbfchar/g))
+      for (const x of blk[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>/g)) map.set(parseInt(x[1], 16), hexStr(x[2]));
+    for (const blk of t.matchAll(/beginbfrange([\s\S]*?)endbfrange/g))
+      for (const x of blk[1].matchAll(/<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*(<[0-9a-fA-F]+>|\[[^\]]*\])/g)) {
+        const a = parseInt(x[1], 16), b = parseInt(x[2], 16);
+        if (x[3][0] === '[') {
+          const arr = [...x[3].matchAll(/<([0-9a-fA-F]+)>/g)].map((y) => hexStr(y[1]));
+          for (let c = a; c <= b; c++) map.set(c, arr[c - a] || '');
+        } else {
+          const base = parseInt(x[3].slice(1, -1), 16);
+          for (let c = a; c <= b; c++) map.set(c, String.fromCharCode(base + c - a));
+        }
+      }
+    return map;
+  }
+  const items = [];
+  for (const [, page] of objs) {
+    if (!/\/Type\s*\/Page\b/.test(page.dict)) continue;
+    let res = page.dict;
+    const resRef = ref(page.dict, 'Resources');
+    if (resRef) res = objs.get(resRef).dict;
+    const fontBlock = (res.match(/\/Font\s*<<([^>]*)>>/) || [])[1] || '';
+    const fonts = {};
+    for (const f of fontBlock.matchAll(/\/([\w.+-]+)\s+(\d+)\s+0\s+R/g)) {
+      const fd = objs.get(f[2])?.dict || '';
+      const tu = ref(fd, 'ToUnicode');
+      fonts[f[1]] = { two: /Identity-H/.test(fd), map: tu ? await cmap(tu) : new Map() };
+    }
+    const cm = page.dict.match(/\/Contents\s*(\[[^\]]*\]|\d+\s+0\s+R)/);
+    const ids = cm ? [...cm[1].matchAll(/(\d+)\s+0\s+R/g)].map((x) => x[1]) : [];
+    let content = '';
+    for (const id of ids) content += (await inflate(objs.get(id))) + '\n';
+    // Toán tử chữ: Tf, Tm, Td, TD, T*, Tj, TJ, BT
+    let font = null, x = 0, y = 0, lx = 0, ly = 0, lead = 0;
+    const decode = (raw, isHex) => {
+      let codes = [];
+      if (isHex) {
+        const h = raw.replace(/\s+/g, '');
+        const step = font?.two ? 4 : 2;
+        for (let i = 0; i + step <= h.length; i += step) codes.push(parseInt(h.slice(i, i + step), 16));
+      } else {
+        const str = raw.replace(/\\([nrtbf()\\]|[0-7]{1,3})/g, (_, e) => (/^[0-7]/.test(e) ? String.fromCharCode(parseInt(e, 8)) : { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }[e] || e));
+        if (font?.two) for (let i = 0; i + 1 < str.length; i += 2) codes.push((str.charCodeAt(i) << 8) | str.charCodeAt(i + 1));
+        else codes = [...str].map((c) => c.charCodeAt(0));
+      }
+      return codes.map((c) => (font?.map.has(c) ? font.map.get(c) : font?.two ? '' : String.fromCharCode(c))).join('');
+    };
+    const tok = /\[((?:<[^>]*>|\((?:\\.|[^\\)])*\)|[^\]])*)\]\s*TJ|<([0-9a-fA-F\s]*)>\s*Tj|\(((?:\\.|[^\\)])*)\)\s*Tj|\/([\w.+-]+)\s+[-\d.]+\s+Tf|([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+([-\d.]+)\s+Tm|([-\d.]+)\s+([-\d.]+)\s+T[dD]|T\*|\bBT\b|([-\d.]+)\s+TL/g;
+    let t;
+    while ((t = tok.exec(content))) {
+      const w = t[0];
+      if (w === 'BT') { x = y = lx = ly = 0; continue; }
+      if (t[4]) { font = fonts[t[4]] || null; continue; }
+      if (t[5] !== undefined) { x = lx = +t[9]; y = ly = +t[10]; continue; }
+      if (t[11] !== undefined) { lx += +t[11]; ly += +t[12]; if (/TD$/.test(w)) lead = -t[12]; x = lx; y = ly; continue; }
+      if (w === 'T*') { ly -= lead; x = lx; y = ly; continue; }
+      if (t[13] !== undefined) { lead = +t[13]; continue; }
+      let txt = '';
+      if (t[1] !== undefined) for (const p of t[1].matchAll(/<([0-9a-fA-F\s]*)>|\(((?:\\.|[^\\)])*)\)/g)) txt += p[1] !== undefined ? decode(p[1], true) : decode(p[2], false);
+      else if (t[2] !== undefined) txt = decode(t[2], true);
+      else txt = decode(t[3], false);
+      if (txt.trim()) items.push({ x, y, t: txt });
+    }
+  }
+  // gom theo hàng (y gần nhau), mỗi hàng xếp theo x
+  items.sort((a, b) => b.y - a.y || a.x - b.x);
+  const rows = [];
+  for (const it of items) {
+    const r = rows.find((q) => Math.abs(q.y - it.y) < 3);
+    if (r) r.cells.push(it);
+    else rows.push({ y: it.y, cells: [it] });
+  }
+  return rows.map((r) => r.cells.sort((a, b) => a.x - b.x).map((c) => ({ x: Math.round(c.x), t: c.t.trim() })));
+}
+
+const KTTV = 'https://kttvnb.vn';
+const KTTV_LIST = KTTV + '/index.php/thong-tin-kttv/thuy-van';
+
+const num = (s) => (/^-?\d+(\.\d+)?$/.test(s) ? Number(s) : null);
+/** "14.30" → "14:30", "1.00" → "01:00", "05.15" → "05:15". */
+function hhmm(s) {
+  const m = String(s || '').match(/^(\d{1,2})[.:](\d{2})$/);
+  return m ? `${m[1].padStart(2, '0')}:${m[2]}` : null;
+}
+/** 8 ô: đỉnh 1, giờ, đỉnh 2, giờ, chân 1, giờ, chân 2, giờ ("ct" = không có). */
+function readCells(cells) {
+  const pair = (i) => {
+    const h = num(cells[i]);
+    const t = hhmm(cells[i + 1]);
+    return h == null || !t ? null : { h, t };
+  };
+  return { peaks: [pair(0), pair(2)].filter(Boolean), lows: [pair(4), pair(6)].filter(Boolean) };
+}
+
+/** Các dòng chữ của bản tin → số liệu. */
+function parseBulletin(rows) {
+  const texts = rows.map((r) => r.map((c) => c.t));
+  const flat = texts.map((r) => r.join(' '));
+  const out = { stations: {}, thresholds: [], warning: '', no: '', issued: null };
+  const iss = flat.map((l) => l.match(/Tin phát lúc:?\s*(\d{1,2}):(\d{2}) giờ ngày (\d{1,2}) tháng (\d{1,2}) năm (\d{4})/)).find(Boolean);
+  if (!iss) throw new Error('Không thấy giờ phát bản tin');
+  const year = Number(iss[5]);
+  const issMonth = Number(iss[4]);
+  out.issued = `${iss[5]}-${iss[4].padStart(2, '0')}-${iss[3].padStart(2, '0')} ${iss[1].padStart(2, '0')}:${iss[2]}`;
+  out.no = (flat.map((l) => l.match(/Bản tin số\s*:?\s*([\w/]+)/)).find(Boolean) || [])[1] || '';
+  const dayOf = (ddmm) => {
+    const [d, m] = ddmm.split('/').map(Number);
+    const y = m < issMonth - 6 ? year + 1 : m > issMonth + 6 ? year - 1 : year;
+    return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+  };
+  for (const r of texts)
+    r.forEach((c, i) => {
+      const m = c.match(/^BĐ\s*(I{1,3})\s*:?$/);
+      if (m && num(String(r[i + 1] || '').replace(/\s*m$/, '')) != null) out.thresholds[m[1].length - 1] = num(r[i + 1].replace(/\s*m$/, ''));
+    });
+
+  const iObs = flat.findIndex((l) => /MỰC NƯỚC THỰC ĐO NGÀY/.test(l));
+  const iFc = flat.findIndex((l) => /MỰC NƯỚC DỰ BÁO/.test(l));
+  const iWarn = flat.findIndex((l) => /^Cảnh báo/.test(l));
+  if (iObs < 0 || iFc < 0) throw new Error('Không thấy bảng mực nước');
+  const obsDay = (flat[iObs].match(/(\d{2})\/(\d{2})\/(\d{4})/) || []).slice(1);
+  const station = (name) => (out.stations[name] ||= { observed: null, forecast: [] });
+
+  for (let i = iObs + 1; i < iFc; i++) {
+    const r = rows[i];
+    if (r.length < 6 || r[0].x > 60 || !/[A-Za-zÀ-ỹ]/.test(r[0].t) || r.length < 4) continue;
+    const vals = r.slice(2).map((c) => c.t);
+    if (num(vals[0]) == null && vals[0] !== 'ct') continue;
+    station(r[0].t).observed = { day: obsDay.length ? `${obsDay[2]}-${obsDay[1]}-${obsDay[0]}` : null, ...readCells(vals) };
+  }
+
+  // bảng dự báo: mỗi trạm 5 dòng liền nhau, tên trạm nằm ở một dòng trong khối
+  let block = [];
+  const flush = () => {
+    const name = block.find((b) => b.name)?.name;
+    if (name) station(name).forecast = block.map((b) => b.row);
+    block = [];
+  };
+  for (let i = iFc + 1; i < (iWarn < 0 ? rows.length : iWarn); i++) {
+    const r = rows[i];
+    const di = r.findIndex((c) => /^\d{2}\/\d{2}$/.test(c.t));
+    if (di < 0) continue;
+    const day = dayOf(r[di].t);
+    if (block.length && day <= block[block.length - 1].row.day) flush();
+    const name = r.slice(0, di).map((c) => c.t).join(' ').trim() || null;
+    block.push({ name, row: { day, ...readCells(r.slice(di + 1).map((c) => c.t)) } });
+  }
+  flush();
+  if (iWarn >= 0) out.warning = [flat[iWarn], flat[iWarn + 1] || ''].join(' ').replace(/^Cảnh báo\s*:\s*/, '').replace(/\s+/g, ' ').trim();
+  if (!Object.values(out.stations).some((s) => s.forecast.length)) throw new Error('Không đọc được bảng dự báo');
+  return out;
+}
+
+async function fetchText(url) {
+  const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0 (SoNha household app)' }, cf: { cacheTtl: 300 } });
+  if (!r.ok) throw new Error(`${url} → ${r.status}`);
+  return r.text();
+}
+
+/** Tải bản tin mới nhất từ kttvnb.vn. */
+async function fetchTideBulletin() {
+  const list = await fetchText(KTTV_LIST);
+  const links = [...list.matchAll(/href="([^"]*\/(\d+)-ba-n-tin-da-ba-o-tha-y-v-n-ha-n-nga-n-khu-va-c-tp-ha-cha-minh[^"]*)"/g)].sort((a, b) => b[2] - a[2]);
+  if (!links.length) throw new Error('Không thấy bản tin thủy văn hạn ngắn TP.HCM');
+  const article = new URL(links[0][1].replace(/&amp;/g, '&'), KTTV).href;
+  const html = await fetchText(article);
+  const pdfPath = (html.match(/["']([^"']*attachments\/article\/\d+\/[^"']+\.pdf)["']/i) || [])[1];
+  if (!pdfPath) throw new Error('Không thấy file PDF bản tin');
+  const pdfUrl = new URL(pdfPath, article).href;
+  const res = await fetch(pdfUrl, { headers: { 'User-Agent': 'Mozilla/5.0 (SoNha household app)' } });
+  if (!res.ok) throw new Error(`PDF → ${res.status}`);
+  const data = parseBulletin(await pdfLines(new Uint8Array(await res.arrayBuffer())));
+  return { ...data, url: pdfUrl, article, fetchedAt: Date.now() };
 }
 
 // ---------------------------------------------------------------------
@@ -423,7 +653,7 @@ const LUNAR = (() => {
   }
 
 
-  const TIDE_DEFAULT = { on: true, kys: ['ram'], season: 'all', hour: 8 };
+  const TIDE_DEFAULT = { on: true, kys: ['ram'], season: 'all', hour: 8, station: 'Phú An', alarm: 0 };
   const TIDE_HOURS = 'khoảng 16h – 20h';
   const TIDE_SEARCH = 'https://www.google.com/search?q=' + encodeURIComponent('dự báo triều cường TPHCM hôm nay');
 
@@ -486,7 +716,39 @@ const LUNAR = (() => {
     return null;
   }
 
-  return { toLunar, nextLunar, tideConfig, tideDay, nextTide, TIDE_HOURS };
+  // ---------- Số liệu trực tiếp (bản tin Đài KTTV Nam Bộ, Worker tải mỗi sáng) ----------
+  const STATIONS = [
+    { id: 'Phú An', note: 'gần Gò Vấp' },
+    { id: 'Nhà Bè', note: 'phía nam' },
+    { id: 'Thủ Dầu Một', note: 'phía bắc' },
+  ];
+  const ALARMS = ['BĐ I', 'BĐ II', 'BĐ III'];
+  const DEFAULT_TH = [1.4, 1.5, 1.6];
+
+  /** "1,57 m" */
+  const meters = (h) => `${h.toFixed(2).replace('.', ',')} m`;
+
+  /** Cấp báo động của một mực nước: 0 = dưới BĐ I, 1..3 = BĐ I..III. */
+  function alarmOf(h, th) {
+    const t = th && th.length === 3 ? th : DEFAULT_TH;
+    return h >= t[2] ? 3 : h >= t[1] ? 2 : h >= t[0] ? 1 : 0;
+  }
+
+  /** Số liệu của trạm đã chọn trong bản tin, kèm ngưỡng nhắc. null nếu không có. */
+  function liveStation(live, cfg) {
+    const st = live?.stations?.[cfg.station || 'Phú An'];
+    if (!st?.forecast?.length) return null;
+    const th = live.thresholds?.length === 3 ? live.thresholds : DEFAULT_TH;
+    const alarm = Math.min(2, Math.max(0, Number(cfg.alarm) || 0));
+    return { name: cfg.station || 'Phú An', ...st, th, limit: th[alarm], alarm, issued: live.issued, no: live.no, url: live.url, warning: live.warning };
+  }
+
+  /** Đỉnh triều trong ngày xếp theo giờ. */
+  const peaksByTime = (row) => [...(row?.peaks || [])].sort((a, b) => a.t.localeCompare(b.t));
+  /** Chiều tối = đỉnh từ 15:00 đến 22:59. */
+  const isEvening = (p) => p.t >= '15:00' && p.t < '23:00';
+
+  return { toLunar, nextLunar, tideConfig, tideDay, nextTide, TIDE_HOURS, liveStation, alarmOf, meters, peaksByTime, ALARMS };
 })();
 
 async function loadTideConfig(env) {
@@ -499,9 +761,93 @@ const dm = (s) => {
   return `${Number(d)}/${Number(m)}`;
 };
 
-/** Nội dung nhắc triều cường hôm nay (trong đợt, hoặc ngày trước khi đợt bắt đầu). null nếu không có. */
-function tideAlert(day, cfg) {
+// ---------- Bản tin trực tiếp: lưu trong bảng meta ----------
+// Tải lại khi bản tin đang lưu chưa phải của hôm nay, từ 9h sáng (bản tin ra ~8h45),
+// thử lại cách nhau ít nhất 30 phút nếu lỗi / chưa có bản mới.
+async function getLiveTide(env, { force = false } = {}) {
+  const row = await env.DB.prepare("SELECT v FROM meta WHERE k = 'tide:live'").first();
+  let live = row ? JSON.parse(row.v) : null;
+  const tryRow = await env.DB.prepare("SELECT v FROM meta WHERE k = 'tide:try'").first();
+  const tried = tryRow ? JSON.parse(tryRow.v) : { at: 0, error: null };
+  const { day, hour } = vnNow();
+  const stale = !live || (live.issued || '').slice(0, 10) < day;
+  if ((force && Date.now() - tried.at > 60000) || (stale && hour >= 9 && Date.now() - tried.at > 30 * 60000)) {
+    const at = Date.now();
+    try {
+      const fresh = await fetchTideBulletin();
+      // chỉ giữ các trạm trên sông Sài Gòn / Nhà Bè cho gọn
+      const keep = ['Phú An', 'Nhà Bè', 'Thủ Dầu Một'];
+      fresh.stations = Object.fromEntries(Object.entries(fresh.stations).filter(([k]) => keep.includes(k)));
+      if (!live || fresh.issued >= live.issued) {
+        live = fresh;
+        await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('tide:live', ?1) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(JSON.stringify(live)).run();
+      }
+      tried.error = null;
+    } catch (e) {
+      tried.error = e.message || String(e);
+      console.log('tide fetch error', tried.error);
+    }
+    tried.at = at;
+    await env.DB.prepare("INSERT INTO meta (k, v) VALUES ('tide:try', ?1) ON CONFLICT (k) DO UPDATE SET v = excluded.v").bind(JSON.stringify(tried)).run();
+  }
+  return { live, triedAt: tried.at, error: tried.error };
+}
+
+const m2 = (h) => LUNAR.meters(h);
+const alarmName = (h, th) => {
+  const a = LUNAR.alarmOf(h, th);
+  return a ? `≥ ${LUNAR.ALARMS[a - 1]}` : '';
+};
+/** "16:00" → "16h chiều", "02:30" → "2h30 sáng". */
+function clock(t) {
+  const [h, m] = t.split(':').map(Number);
+  return `${h}h${m ? String(m).padStart(2, '0') : ''} ${h < 11 ? 'sáng' : h < 13 ? 'trưa' : h < 18 ? 'chiều' : 'tối'}`;
+}
+const peakText = (p, th) => `${clock(p.t)} ${m2(p.h)}${alarmName(p.h, th) ? ` (${alarmName(p.h, th)})` : ''}`;
+
+/** Nhắc theo bản tin thật: hôm nay có đỉnh vượt ngưỡng, hoặc mai bắt đầu vượt. undefined = không có số liệu cho hôm nay. */
+function liveAlert(day, cfg, live) {
+  const st = LUNAR.liveStation(live, cfg);
+  const today = st?.forecast.find((r) => r.day === day);
+  if (!today) return undefined;
+  const hour = Number(cfg.hour ?? 8);
+  const over = (r) => LUNAR.peaksByTime(r).filter((p) => p.h >= st.limit);
+  const src = `Trạm ${st.name} · bản tin Đài KTTV Nam Bộ ${st.issued.slice(11)} ${dm(st.issued.slice(0, 10))}`;
+  // đỉnh hôm nay đã qua (VD 2h sáng khi nhắc lúc 8h) thì không nhắc nữa
+  const nowT = `${String(vnNow().hour).padStart(2, '0')}:00`;
+  const hits = over(today).filter((p) => p.t >= nowT);
+  if (hits.length) {
+    const top = hits.reduce((a, b) => (b.h > a.h ? b : a));
+    const evening = hits.filter((p) => p.t >= '15:00' && p.t < '23:00');
+    const next = st.forecast.find((r) => r.day === addDays(day, 1));
+    const tmr = next ? over(next) : [];
+    return {
+      hour,
+      short: `triều ${m2(top.h)}`,
+      title: evening.length ? `🌊 Triều cường chiều tối nay · ${m2(evening[0].h)} lúc ${clock(evening[0].t)}` : `🌊 Triều cường hôm nay · ${m2(top.h)} lúc ${clock(top.t)}`,
+      body: `${hits.map((p) => peakText(p, st.th)).join(' · ')}. ${tmr.length ? `Mai: ${tmr.map((p) => peakText(p, st.th)).join(' · ')}. ` : ''}${src}.`,
+      line: `🌊 Triều ${st.name}: ${hits.map((p) => peakText(p, st.th)).join(' · ')}`,
+    };
+  }
+  const next = st.forecast.find((r) => r.day === addDays(day, 1));
+  const tmr = next ? over(next) : [];
+  if (tmr.length) {
+    return {
+      hour,
+      short: 'triều cường từ mai',
+      title: '🌊 Mai có triều cường',
+      body: `${tmr.map((p) => peakText(p, st.th)).join(' · ')}. Cân đối lịch di chuyển. ${src}.`,
+      line: `🌊 Mai triều ${st.name}: ${tmr.map((p) => peakText(p, st.th)).join(' · ')}`,
+    };
+  }
+  return null;
+}
+
+/** Nội dung nhắc triều cường hôm nay. Có bản tin thì theo số liệu thật, không thì ước lượng theo âm lịch. */
+function tideAlert(day, cfg, live = null) {
   if (!cfg.on) return null;
+  const real = liveAlert(day, cfg, live);
+  if (real !== undefined) return real;
   const w = LUNAR.nextTide(day, cfg, 2);
   if (!w) return null;
   const a = w.days[0].lunar;

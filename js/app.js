@@ -1,7 +1,7 @@
 import * as S from './store.js';
 import * as D from './schedule.js';
 import { lunarShort, toLunar } from './lunar.js';
-import { tideConfig, nextTide, KYS, TIDE_HOURS, TIDE_SEARCH } from './tide.js';
+import { tideConfig, nextTide, KYS, TIDE_HOURS, TIDE_SEARCH, STATIONS, ALARMS, meters, alarmOf, liveStation, peaksByTime, isEvening } from './tide.js';
 import { enablePush, disablePush, pushState, refreshPushOwner, isStandalone } from './push.js';
 
 // ---------- Danh mục & mẫu ----------
@@ -332,9 +332,81 @@ function section(title, list, today, extra = '') {
 const tideCfg = () => tideConfig(S.get('config', 'tide'));
 const dmy = (s) => `${Number(s.slice(8))}/${Number(s.slice(5, 7))}`;
 
-/** Thẻ đợt triều cường ở màn Hôm nay: hiện khi đợt đang diễn ra hoặc bắt đầu trong 5 ngày tới. */
+// Bản tin trực tiếp của Đài KTTV Nam Bộ: Worker tải mỗi sáng, app lấy qua /tide
+const LIVE_KEY = 'sonha:tideLive';
+let tideLive = (() => {
+  try {
+    return JSON.parse(localStorage.getItem(LIVE_KEY)) || null;
+  } catch {
+    return null;
+  }
+})();
+let tideLoadedAt = 0;
+async function loadLiveTide(force = false) {
+  if (!S.device.api || (!force && Date.now() - tideLoadedAt < 20 * 60000)) return;
+  tideLoadedAt = Date.now();
+  try {
+    const r = await S.api(force ? '/tide?refresh=1' : '/tide');
+    tideLive = { live: r.live, error: r.error, triedAt: r.triedAt, at: Date.now() };
+    try {
+      localStorage.setItem(LIVE_KEY, JSON.stringify(tideLive));
+    } catch {}
+    scheduleRender();
+  } catch {}
+}
+/** "16:00" → "16h", "02:30" → "2h30" */
+const clockShort = (t) => {
+  const [h, m] = t.split(':').map(Number);
+  return `${h}h${m ? String(m).padStart(2, '0') : ''}`;
+};
+const clockLong = (t) => {
+  const h = Number(t.slice(0, 2));
+  return `${clockShort(t)} ${h < 11 ? 'sáng' : h < 13 ? 'trưa' : h < 18 ? 'chiều' : 'tối'}`;
+};
+
+/** Thẻ triều theo bản tin thật (5 ngày, 2 đỉnh/ngày). null nếu bản tin không có hôm nay. */
+function liveTideCard(t, cfg) {
+  const st = liveStation(tideLive?.live, cfg);
+  if (!st) return null;
+  const rows = st.forecast.filter((r) => r.day >= t);
+  if (!rows.length || rows[0].day !== t) return null;
+  const nowT = `${String(new Date().getHours()).padStart(2, '0')}:00`;
+  const over = (r) => peaksByTime(r).filter((p) => p.h >= st.limit && (r.day !== t || p.t >= nowT));
+  const first = rows.find((r) => over(r).length);
+  let head;
+  let cls = 'calm';
+  if (first) {
+    const hits = over(first);
+    const ev = hits.find(isEvening) || hits.reduce((a, b) => (b.h > a.h ? b : a));
+    const n = D.diffDays(t, first.day);
+    const when = n === 0 ? (isEvening(ev) ? 'Chiều tối nay' : 'Hôm nay') : n === 1 ? 'Mai' : `${D.weekday(first.day)} ${dmy(first.day)}`;
+    head = `${when} triều ${meters(ev.h)} lúc ${clockLong(ev.t)}`;
+    cls = `a${alarmOf(Math.max(...rows.flatMap((r) => r.peaks.map((p) => p.h))), st.th)}`;
+  } else head = `Triều dưới ${ALARMS[st.alarm]} trong ${rows.length} ngày tới`;
+  const days = rows
+    .map((r) => {
+      const l = toLunar(r.day);
+      const pk = peaksByTime(r)
+        .map((p) => `<span class="pk a${alarmOf(p.h, st.th)}">${clockShort(p.t)} <b>${p.h.toFixed(2).replace('.', ',')}</b></span>`)
+        .join('');
+      return `<div class="tide-day live${r.day === t ? ' now' : ''}"><b>${D.weekday(r.day)} ${dmy(r.day)}</b><i>${l.day}/${l.month} âm</i>${pk}</div>`;
+    })
+    .join('');
+  const obs = st.observed?.peaks?.length ? st.observed.peaks.reduce((a, b) => (b.h > a.h ? b : a)) : null;
+  return `
+  <section class="card tide ${cls}">
+    <div class="tide-head"><span class="tide-ico">🌊</span><div><b>${esc(head)}</b><div class="hint">Trạm ${esc(st.name)} · bản tin ${esc(st.issued.slice(11))} ${dmy(st.issued.slice(0, 10))} · Đài KTTV Nam Bộ</div></div></div>
+    <div class="tide-days">${days}</div>
+    <div class="hint">Báo động: I ${meters(st.th[0])} · II ${meters(st.th[1])} · III ${meters(st.th[2])}${obs ? ` · Đo ngày ${dmy(st.observed.day)}: cao nhất ${meters(obs.h)} lúc ${clockLong(obs.t)}` : ''}.${st.warning ? ` ${esc(st.warning)}` : ''} <a href="${esc(st.url)}" target="_blank" rel="noopener">Bản tin gốc ↗</a></div>
+  </section>`;
+}
+
+/** Thẻ đợt triều cường ở màn Hôm nay: theo bản tin thật nếu có, không thì ước lượng theo âm lịch. */
 function tideCard(t) {
   const cfg = tideCfg();
+  if (!cfg.on) return '';
+  const live = liveTideCard(t, cfg);
+  if (live) return live;
   const w = nextTide(t, cfg, 6);
   if (!w) return '';
   const now = w.days.find((d) => d.day === t);
@@ -354,33 +426,41 @@ function tideCard(t) {
     .join('');
   return `
   <section class="card tide ${w.level.id}">
-    <div class="tide-head"><span class="tide-ico">🌊</span><div><b>${head}</b><div class="hint">${a.day}/${a.month} → ${b.day}/${b.month} âm · ${esc(w.level.label)}</div></div></div>
+    <div class="tide-head"><span class="tide-ico">🌊</span><div><b>${head}</b><div class="hint">${a.day}/${a.month} → ${b.day}/${b.month} âm · ${esc(w.level.label)} · ước lượng theo âm lịch</div></div></div>
     <div class="tide-days">${days}</div>
-    <div class="hint">Đỉnh triều thường chiều tối (${TIDE_HOURS}). Sắp xếp đi sớm hoặc về muộn, tránh đường hay ngập. <a href="${TIDE_SEARCH}" target="_blank" rel="noopener">Xem dự báo giờ đỉnh triều ↗</a></div>
+    <div class="hint">Chưa có bản tin hôm nay của Đài KTTV Nam Bộ. Đỉnh triều thường chiều tối (${TIDE_HOURS}). <a href="${TIDE_SEARCH}" target="_blank" rel="noopener">Xem dự báo ↗</a></div>
   </section>`;
 }
 
 function tideSettings() {
   const c = tideCfg();
   const w = nextTide(D.today(), c, 400);
+  const lv = tideLive;
+  const status = lv?.live
+    ? `Bản tin số ${esc(lv.live.no)} lúc ${esc(lv.live.issued.slice(11))} ${dmy(lv.live.issued.slice(0, 10))}. Máy chủ tự tải bản mới mỗi sáng sau 9h.`
+    : 'Chưa tải được bản tin.';
   return `
   <section><h2>🌊 Cảnh báo triều cường</h2>
   <form class="card form" data-form="tide">
-    <label class="check"><input type="checkbox" name="on" ${c.on ? 'checked' : ''}> Nhắc khi chiều tối có triều cường</label>
-    <div class="label">Kỳ triều</div>
-    ${KYS.map((k) => `<label class="check"><input type="checkbox" name="kys" value="${k.id}" ${c.kys.includes(k.id) ? 'checked' : ''}> ${k.name} <span class="hint">· ${k.range}</span></label>`).join('')}
+    <label class="check"><input type="checkbox" name="on" ${c.on ? 'checked' : ''}> Nhắc khi có triều cường</label>
     <div class="row2">
-      <label>Tháng<select name="season">
-        <option value="all" ${c.season !== 'season' ? 'selected' : ''}>Mọi tháng</option>
-        <option value="season" ${c.season === 'season' ? 'selected' : ''}>Mùa triều cường (tháng 9 → Giêng âm)</option>
-      </select></label>
-      <label>Giờ nhắc<select name="hour">${hourOptions(Number(c.hour))}</select></label>
+      <label>Trạm đo<select name="station">${STATIONS.map((x) => `<option value="${x.id}" ${x.id === c.station ? 'selected' : ''}>${x.id} (${x.note})</option>`).join('')}</select></label>
+      <label>Nhắc khi từ<select name="alarm">${ALARMS.map((x, i) => `<option value="${i}" ${i === Number(c.alarm) ? 'selected' : ''}>${x}</option>`).join('')}</select></label>
     </div>
+    <label>Giờ nhắc<select name="hour">${hourOptions(Number(c.hour))}</select></label>
+    <div class="hint">Số liệu thật: bản tin dự báo thủy văn 5 ngày của Đài KTTV Nam Bộ (2 đỉnh triều mỗi ngày, có giờ). ${status}${
+      lv?.error ? ` <span class="warn">Lần tải gần nhất lỗi: ${esc(lv.error)}</span>` : ''
+    }</div>
+    <button class="btn" type="button" data-act="tideRefresh">↻ Tải bản tin mới nhất</button>
+    <div class="label">Khi chưa có bản tin — ước lượng theo âm lịch</div>
+    ${KYS.map((k) => `<label class="check"><input type="checkbox" name="kys" value="${k.id}" ${c.kys.includes(k.id) ? 'checked' : ''}> ${k.name} <span class="hint">· ${k.range}</span></label>`).join('')}
+    <label>Tháng<select name="season">
+      <option value="all" ${c.season !== 'season' ? 'selected' : ''}>Mọi tháng</option>
+      <option value="season" ${c.season === 'season' ? 'selected' : ''}>Mùa triều cường (tháng 9 → Giêng âm)</option>
+    </select></label>
     <div class="hint">${
-      c.on && w
-        ? `Đợt gần nhất: ${D.weekday(w.start)} ${dmy(w.start)} → ${D.weekday(w.end)} ${dmy(w.end)} (${w.days[0].lunar.day}/${w.days[0].lunar.month} → ${w.days[w.days.length - 1].lunar.day}/${w.days[w.days.length - 1].lunar.month} âm). `
-        : ''
-    }Thông báo gửi cả hai máy: hôm trước đợt và mỗi ngày trong đợt. Ngày tính theo âm lịch, giờ đỉnh triều là ước lượng (${TIDE_HOURS}) — mức nước thật xem bản tin Đài KTTV Nam Bộ.</div>
+      c.on && w ? `Đợt ước lượng gần nhất: ${D.weekday(w.start)} ${dmy(w.start)} → ${D.weekday(w.end)} ${dmy(w.end)}. ` : ''
+    }Thông báo gửi cả hai máy: hôm trước và trong ngày có đỉnh triều vượt ngưỡng.</div>
   </form></section>`;
 }
 
@@ -390,10 +470,12 @@ function saveTide(form) {
   document.activeElement?.blur();
   S.put('config', {
     id: 'tide',
-    on: f.get('on') === 'on' && kys.length > 0,
+    on: f.get('on') === 'on',
     kys: kys.length ? kys : ['ram'],
     season: f.get('season') || 'all',
     hour: Number(f.get('hour') ?? 8),
+    station: f.get('station') || 'Phú An',
+    alarm: Number(f.get('alarm') || 0),
   });
   toast('Đã lưu cảnh báo triều cường');
 }
@@ -2474,6 +2556,11 @@ const actions = {
       alert(e.message);
     }
   },
+  tideRefresh: async () => {
+    toast('Đang tải bản tin…');
+    await loadLiveTide(true);
+    toast(tideLive?.error ? `Lỗi: ${tideLive.error}` : tideLive?.live ? `Bản tin ${tideLive.live.issued.slice(11)} ${dmy(tideLive.live.issued.slice(0, 10))}` : 'Chưa có bản tin');
+  },
   remindNow: async () => {
     try {
       await S.sync();
@@ -2650,11 +2737,13 @@ const ICON = {
 S.onChange(scheduleRender);
 render();
 S.sync();
+loadLiveTide();
 checkInterruptedScan();
 
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     S.sync();
+    loadLiveTide();
     render(); // sang ngày mới thì nhãn hạn đổi theo
   }
 });

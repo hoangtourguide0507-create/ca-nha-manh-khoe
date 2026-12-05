@@ -533,3 +533,19 @@ h2.day-h small { color: var(--muted); font-weight: 700; font-size: 12.5px; margi
 .tide-day.now { background: #3d8ee0; border-color: #3d8ee0; color: #fff; }
 .tide-day.now b, .tide-day.now i { color: #e8f3ff; }
 .card.tide a { color: #2f7fd0; font-weight: 800; }
+/* Triều cường — số liệu bản tin (v1.26) */
+.card.tide.calm { border-color: #e2f0ff; background: var(--surface); }
+.card.tide.a1 { border-color: #a9d6ff; }
+.card.tide.a2 { border-color: #ffd37a; background: linear-gradient(160deg, #fff6e0, #fff 72%); }
+.card.tide.a3 { border-color: #ff9fae; background: linear-gradient(160deg, #ffeef1, #fff 72%); }
+.tide-day.live { min-width: 62px; display: flex; flex-direction: column; gap: 2px; padding: 6px 3px; }
+.tide-day.live > b { font-size: 11px; }
+.tide-day .pk { display: block; font-size: 11px; font-weight: 700; color: var(--muted); border-radius: 8px; padding: 1px 0; }
+.tide-day .pk b { color: var(--text); font-weight: 900; font-size: 12px; }
+.tide-day .pk.a1 { background: #e2f0ff; }
+.tide-day .pk.a2 { background: #ffe9b8; }
+.tide-day .pk.a3 { background: #ffd0d8; }
+.tide-day.now .pk { color: #e8f3ff; }
+.tide-day.now .pk b { color: #fff; }
+.tide-day.now .pk.a1, .tide-day.now .pk.a2, .tide-day.now .pk.a3 { background: rgba(255, 255, 255, 0.22); }
+.hint .warn, span.warn { color: var(--warn); }
